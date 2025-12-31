@@ -1,42 +1,34 @@
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
+import numpy
+import pandas
+import matplotlib.pyplot
+import os
+import psutil
+import soundfile
+
+# Should stay 60 if we want to analyze only a few hours.
+# 3600 might be useful though if audio is multiple days.
+BUCKET_SIZE_SECONDS = 60
 
 def print_memory_usage():
-    import os
-    import psutil
-
     process = psutil.Process(os.getpid())
-    print(f"Memory in MB used by Python process: {process.memory_info().rss / 1024 / 1024} MB")
+    print(f"Memory (MB) used by this Python process: {process.memory_info().rss / 1024 / 1024} MB")
 
 print_memory_usage()
-
 print("Loading audio file...")
-import soundfile as sf
-audio, samp_rate = sf.read("Silvester 2024.flac")
-
+audio, sample_rate = soundfile.read("Silvester 2024.flac")
 print_memory_usage()
 
-bucket_size_seconds = 60
-chunk_size = samp_rate*bucket_size_seconds
+chunk_size = sample_rate * BUCKET_SIZE_SECONDS
 
-aggregated_data = pd.DataFrame(columns=['time_bucket', 'amplitude'])
+amplitudes = pandas.DataFrame(columns=['time_bucket', 'amplitude'])
 
-for start in range(0, len(audio), chunk_size):
-    end = min(start + chunk_size, len(audio))
-    audio_chunk = audio[start:end]
-    time_chunk = np.arange(start, end) / samp_rate
+for chunk_start in range(0, len(audio), chunk_size):
+    chunk_end = min(chunk_start + chunk_size, len(audio))
+    audio_chunk = audio[chunk_start:chunk_end]
+    time_chunk = numpy.arange(chunk_start, chunk_end) / sample_rate
 
-    #print_memory_usage()
-    #print(f"Aggregated data is {len(aggregated_data)} rows long.")
-    #print(f"Last rows of aggregated data:")
-    #print(aggregated_data.tail())
-    #print(f"Processing chunk from {start} to {end}...")
-
-    print(".", end="")
-
-    # Convert chunk to a data frame
-    audio_data_chunk = pd.DataFrame({
+    # Convert this chunk to a data frame
+    audio_data_chunk = pandas.DataFrame({
         'time': time_chunk,
         'amplitude': audio_chunk
     })
@@ -44,28 +36,21 @@ for start in range(0, len(audio), chunk_size):
     # Change the amplitude to a positive value
     audio_data_chunk['amplitude'] = audio_data_chunk['amplitude'].abs()
 
-    # Add up all the amplitudes in the chunk
-    aggregated_chunk = audio_data_chunk['amplitude'].sum()
+    # Add up all the amplitudes in this chunk
+    summarized_amplitudes = audio_data_chunk['amplitude'].sum()
 
     # Add the time and the aggregated amplitude to the aggregated data
-    aggregated_data = pd.concat([aggregated_data, pd.DataFrame({
+    amplitudes = pandas.concat([amplitudes, pandas.DataFrame({
         'time_bucket': [(time_chunk.min() / 60)],
-        'amplitude': [aggregated_chunk]
+        'amplitude': [summarized_amplitudes]
     })], ignore_index=True)
 
-# Show the first few rows of the aggregated data
-#print("Aggregated audio data:")
-#print(aggregated_data.head())
-
-print("\n")
-print(f"Aggregated data is {len(aggregated_data)} rows long.")
-print(f"Last rows of aggregated data:")
-print(aggregated_data.tail())
+print(f"Aggregated data is {len(amplitudes)} rows long.")
 
 print(f"Plotting aggregated data...")
-plt.plot(aggregated_data['time_bucket'], aggregated_data['amplitude'])
-plt.xticks(ticks=np.arange(0, aggregated_data['time_bucket'].max(), 10))
-plt.xlabel("Time (minutes)")
-plt.ylabel("Amplitude")
-plt.title("Aggregated Audio Data")
-plt.show()
+matplotlib.pyplot.plot(amplitudes['time_bucket'], amplitudes['amplitude'])
+matplotlib.pyplot.xticks(ticks=numpy.arange(0, amplitudes['time_bucket'].max(), 10))
+matplotlib.pyplot.xlabel("time (minutes)")
+matplotlib.pyplot.ylabel("amplitude")
+matplotlib.pyplot.title("aggregated audio data")
+matplotlib.pyplot.show()
