@@ -1,7 +1,7 @@
 ## Files
 
 - `Silvester 2024.flac` starts at 22:37
-- `Silvester 2025.flac` starts at ...
+- `Silvester 2025.flac` starts at 23:13
 
 ## Codec
 
@@ -19,3 +19,4 @@ That reduced a 2:45 hours audio to about 11 MB while the output plot stays basic
 
 - maybe iterate over all files (maybe add a `.json` which might also include additional information like recording datetime, location and equipment)
 - save plot to file
+- align 00:00 into the middle; fill the rest with void.

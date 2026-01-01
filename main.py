@@ -69,7 +69,7 @@ def process_audio(filename):
 
 def main():
     process_audio("Silvester 2024.flac")
-    # process_audio("Silvester 2025.flac")
+    process_audio("Silvester 2025.flac")
 
 
 if __name__ == "__main__":
