@@ -1,157 +1,191 @@
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-import os
 
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
+from matplotlib.lines import Line2D
+from matplotlib.patches import Patch
 import numpy as np
 import pandas as pd
-import psutil
 import soundfile as sf
 
-# Should stay 60 if we want to analyze only a few hours.
-# 3600 might be useful though if audio is multiple days.
-BUCKET_SIZE_SECONDS = 60
+FRAME_SECONDS = 0.125       # short enough to catch single bangs
+BUCKET_SECONDS = 10         # time resolution of the result
 
-PLOT_WIDTH_PX = 1000
-SUBPLOT_HEIGHT_PX = 220
-DPI = 100  # 1000 px / 100 DPI = 10 inches of axes width
+FLOOR_PERCENTILE = 5        # the file's own "quiet" level
+THRESHOLD_DB = 15           # a frame is "loud" this far above the floor
+EDGE_FRACTION = 0.5         # show starts/ends at half of its peak activity
+SMOOTH_SECONDS = 60
+MAX_GAP_SECONDS = 120       # shorter lulls do not end the show
 
 OUTPUT_PNG = "silvester_comparison.png"
-
-# Anchor date used only to place HH:MM:SS on a continuous timeline
 BASE_DATE = datetime(2000, 1, 1)
+MIDNIGHT = BASE_DATE + timedelta(days=1)
 
 
 @dataclass(frozen=True)
 class AudioRecording:
     filename: str
     label: str
-    start_time: str  # "HH:MM:SS", e.g. "23:45:00" or "00:02:30"
+    start_time: str  # "HH:MM:SS"
     note: str = ""
-    rollover_at_noon: bool = True  # Times < 12:00:00 move to the next day for Silvester spans
 
     def start_datetime(self) -> datetime:
-        parsed = datetime.strptime(self.start_time, "%H:%M:%S")
-        dt = BASE_DATE.replace(hour=parsed.hour, minute=parsed.minute, second=parsed.second)
-        if self.rollover_at_noon and parsed.hour < 12:
-            dt += timedelta(days=1)
-        return dt
+        t = datetime.strptime(self.start_time, "%H:%M:%S")
+        dt = BASE_DATE.replace(hour=t.hour, minute=t.minute, second=t.second)
+        return dt + timedelta(days=1) if t.hour < 12 else dt
 
 
-def print_memory_usage() -> None:
-    process = psutil.Process(os.getpid())
-    rss_mb = process.memory_info().rss / 1024 / 1024
-    print(f"Memory (MB) used by this Python process: {rss_mb:.2f} MB")
+def read_levels(filename):
+    """Stream a file. Return per-frame level (dBFS), frame start (s),
+    total duration (s) and share of clipped samples."""
+    levels, times = [], []
+    position = clipped = total = 0
+    with sf.SoundFile(filename) as f:
+        sr = f.samplerate
+        for block in f.blocks(blocksize=sr * BUCKET_SECONDS, dtype="float32", always_2d=True):
+            n = len(block)
+            power = np.mean(np.square(block, dtype=np.float64), axis=1)
+            n_frames = max(1, round(n / (sr * FRAME_SECONDS)))
+            edges = np.linspace(0, n, n_frames + 1).astype(int)
+            mean_power = np.add.reduceat(power, edges[:-1]) / np.diff(edges)
+            levels.append(10 * np.log10(mean_power + 1e-12))
+            times.append((position + edges[:-1]) / sr)
+            clipped += int(np.count_nonzero(np.abs(block) >= 0.999))
+            total += block.size
+            position += n
+    if not levels:
+        raise ValueError(f"{filename} contains no audio")
+    return np.concatenate(levels), np.concatenate(times), position / sr, clipped / total
 
 
-def process_audio(recording: AudioRecording, bucket_seconds: int = BUCKET_SIZE_SECONDS) -> pd.DataFrame:
-    print_memory_usage()
-    start_dt = recording.start_datetime()
-    print(f"Streaming {recording.filename} (start={recording.start_time})...")
-
-    rows: list[dict[str, object]] = []
-    sample_index = 0
-
-    with sf.SoundFile(recording.filename) as audio_file:
-        sample_rate = audio_file.samplerate
-        block_size = sample_rate * bucket_seconds
-
-        for block in audio_file.blocks(blocksize=block_size, dtype="float32", always_2d=True):
-            summarized_amplitude = float(np.abs(block).sum())
-            bucket_dt = start_dt + timedelta(seconds=sample_index / sample_rate)
-
-            rows.append({
-                "time_bucket": bucket_dt,
-                "amplitude": summarized_amplitude,
-            })
-            sample_index += len(block)
-
-    print_memory_usage()
-    df = pd.DataFrame(rows, columns=["time_bucket", "amplitude"])
-    print(f"Aggregated {recording.filename}: {len(df)} buckets.")
-    return df
+def activity_per_bucket(levels, times, threshold_db):
+    """Share of loud frames per bucket. A short last bucket is kept and
+    divided by its own frame count, so it is not biased low."""
+    floor = np.percentile(levels, FLOOR_PERCENTILE)
+    loud = pd.Series(levels > floor + threshold_db, dtype=float)
+    bucket = (times // BUCKET_SECONDS).astype(int)
+    return loud.groupby(bucket).mean().to_numpy()
 
 
-def format_subplot_title(recording: AudioRecording) -> str:
-    title = f"{recording.label} (start {recording.start_time})"
-    if recording.note.strip():
-        title = f"{title} — {recording.note.strip()}"
-    return title
+def smooth_activity(activity):
+    """Rolling mean, so that single quiet buckets do not split the show."""
+    window = SMOOTH_SECONDS // BUCKET_SECONDS
+    smooth = pd.Series(activity).rolling(window, center=True, min_periods=1).mean().to_numpy()
+    return smooth
 
 
-def plot_stacked_recordings(
-    datasets: list[tuple[AudioRecording, pd.DataFrame]],
-    output_path: str = OUTPUT_PNG,
-) -> None:
-    non_empty = [(rec, df) for rec, df in datasets if not df.empty]
-    n = len(non_empty)
-    if n == 0:
-        return
-
-    left_margin_px = 110
-    right_margin_px = 30
-    top_margin_px = 55
-    bottom_margin_px = 65
-    vspace_px = 35
-
-    fig_width_px = left_margin_px + PLOT_WIDTH_PX + right_margin_px
-    fig_height_px = top_margin_px + bottom_margin_px + n * SUBPLOT_HEIGHT_PX + (n - 1) * vspace_px
-
-    fig = plt.figure(figsize=(fig_width_px / DPI, fig_height_px / DPI), dpi=DPI)
-
-    min_time = min(df["time_bucket"].min() for _, df in non_empty)
-    max_time = max(
-        df["time_bucket"].max() + timedelta(seconds=BUCKET_SIZE_SECONDS)
-        for _, df in non_empty
-    )
-
-    axes = []
-    for idx, (recording, df) in enumerate(non_empty):
-        ax_bottom_px = (
-            bottom_margin_px + (n - 1 - idx) * (SUBPLOT_HEIGHT_PX + vspace_px)
-        )
-        rect = [
-            left_margin_px / fig_width_px,
-            ax_bottom_px / fig_height_px,
-            PLOT_WIDTH_PX / fig_width_px,
-            SUBPLOT_HEIGHT_PX / fig_height_px,
-        ]
-        ax = fig.add_axes(rect, sharex=axes[0] if axes else None)
-        axes.append(ax)
-
-        ax.plot(df["time_bucket"], df["amplitude"], linewidth=1.0)
-        ax.set_ylabel("amplitude")
-        ax.set_title(format_subplot_title(recording), loc="left", fontsize=10)
-        ax.grid(True, alpha=0.3)
-
-        if idx < n - 1:
-            plt.setp(ax.get_xticklabels(), visible=False)
-
-    span_minutes = (max_time - min_time).total_seconds() / 60.0
-    tick_interval_minutes = 10 if span_minutes <= 360 else 60
-
-    axes[0].set_xlim(min_time, max_time)
-    axes[-1].xaxis.set_major_locator(mdates.MinuteLocator(interval=tick_interval_minutes))
-    axes[-1].xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
-    axes[-1].set_xlabel("time of day (HH:MM)")
-
-    fig.suptitle("Aggregated Audio Data (Aligned by Start Time)", y=1 - (18 / fig_height_px), fontsize=12)
-
-    fig.savefig(output_path, dpi=DPI)
-    plt.close(fig)
-    print(f"Saved single figure to {output_path} ({fig_width_px}x{fig_height_px} px, plot width={PLOT_WIDTH_PX} px).")
+def show_limits(activity, start_dt):
+    """Return (first, last) bucket index of the show around midnight, or None."""
+    smooth = smooth_activity(activity)
+    offsets = (MIDNIGHT - start_dt).total_seconds()
+    t = np.arange(len(smooth)) * BUCKET_SECONDS - offsets  # seconds after midnight
+    near = np.flatnonzero((t >= -300) & (t <= 900))
+    if near.size == 0 or smooth[near].max() == 0:
+        return None
+    peak = near[np.argmax(smooth[near])]
+    active = np.flatnonzero(smooth >= EDGE_FRACTION * smooth[peak])
+    max_step = MAX_GAP_SECONDS // BUCKET_SECONDS + 1
+    groups = np.split(active, np.flatnonzero(np.diff(active) > max_step) + 1)
+    group = next(g for g in groups if peak in g)
+    return int(group[0]), int(group[-1])
 
 
-def main() -> None:
-    recordings = [
-        AudioRecording("Silvester 2024.flac", "Silvester 2024", start_time="22:37:00", note="Mic unknown"),
-        AudioRecording("Silvester 2025.flac", "Silvester 2025", start_time="23:13:00", note="Mic unknown"),
-        AudioRecording("Silvester 2026.flac", "Silvester 2026", start_time="22:44:00", note="Samson GoMic"),
+def analyze(rec):
+    print(f"\n{rec.label}: reading {rec.filename} ...")
+    levels, times, duration, clipped = read_levels(rec.filename)
+    start = rec.start_datetime()
+    print(f"  recorded {start:%H:%M:%S} to {start + timedelta(seconds=duration):%H:%M:%S}, "
+          f"clipped samples: {clipped:.3%}")
+
+    result = None
+    for threshold in (THRESHOLD_DB - 5, THRESHOLD_DB, THRESHOLD_DB + 5):
+        activity = activity_per_bucket(levels, times, threshold)
+        limits = show_limits(activity, start)
+        if limits is None:
+            print(f"  +{threshold} dB: no show found near midnight")
+            show = None
+        else:
+            first, last = limits
+            begin = first * BUCKET_SECONDS
+            end = min((last + 1) * BUCKET_SECONDS, duration)
+            show = (start + timedelta(seconds=begin), start + timedelta(seconds=end))
+            cut = []
+            if first == 0:
+                cut.append("already running at recording start")
+            if last == len(activity) - 1:
+                cut.append("still running at recording end")
+            note = f"  (at least: {', '.join(cut)})" if cut else ""
+            print(f"  +{threshold} dB: {show[0]:%H:%M:%S} to {show[1]:%H:%M:%S} "
+                  f"= {(end - begin) / 60:.1f} min{note}")
+        if threshold == THRESHOLD_DB:
+            result = (activity, show)
+
+    activity, show = result
+    # bucket edges; the last one is the true end of the file
+    edges = [start + timedelta(seconds=min(i * BUCKET_SECONDS, duration))
+             for i in range(len(activity) + 1)]
+    return rec, edges, activity, show
+
+
+def plot(results):
+    fig, axes = plt.subplots(len(results), 1, figsize=(11, 2.6 * len(results)),
+                             sharex=True, sharey=True, squeeze=False, layout="constrained")
+    # one shared time range, with a little room for the leftmost y-axis labels
+    pad = timedelta(minutes=8)
+    t_min = min(edges[0] for _, edges, _, _ in results) - pad
+    t_max = max(edges[-1] for _, edges, _, _ in results) + pad
+    axes[0, 0].set_xlim(t_min, t_max)
+
+    for ax, (rec, edges, activity, show) in zip(axes[:, 0], results):
+        start, end = edges[0], edges[-1]
+        # hatch the times without audio
+        for a, b in ((t_min, start), (end, t_max)):
+            ax.axvspan(a, b, facecolor="#e4e4e4", edgecolor="#b0b0b0", hatch="//", linewidth=0, zorder=1)
+            if b - a > timedelta(minutes=15):
+                ax.text(a + (b - a) / 2, 50, "no audio", ha="center", va="center", color="#444444",
+                        bbox=dict(facecolor="white", edgecolor="none", pad=3), zorder=3)
+        # the y-axis stands where the audio starts
+        ax.spines["left"].set_position(("data", mdates.date2num(start)))
+        ax.spines["bottom"].set_bounds(mdates.date2num(start), mdates.date2num(end))
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.set_axisbelow("line")  # keeps axis and tick labels above the hatching
+        ax.stairs(activity * 100, mdates.date2num(edges), fill=True)
+        title = f"{rec.label} (start {rec.start_time})"
+        if rec.note.strip():
+            title += f" — {rec.note.strip()}"
+        if show:
+            ax.axvspan(*show, color="orange", alpha=0.2)
+            cut = show[0] <= edges[0] or show[1] >= edges[-1]  # recording cuts it off
+            title += f": show {'at least ' if cut else ''}{(show[1] - show[0]).total_seconds() / 60:.1f} min"
+        ax.axvline(end, color="gray", linestyle="--", linewidth=1)  # recording end
+        ax.text(mdates.date2num(start), 1.03, title, transform=ax.get_xaxis_transform(), fontsize=10)
+        ax.set_ylabel("loud frames (%)")
+        ax.set_ylim(0, 100)
+        ax.grid(alpha=0.3)
+    last_ax = axes[-1, 0]
+    last_ax.xaxis.set_major_locator(mdates.AutoDateLocator())
+    last_ax.xaxis.set_major_formatter(mdates.DateFormatter("%H:%M"))
+    last_ax.set_xlabel("time of day (HH:MM)")
+    handles = [
+        Patch(color="C0", label=f"loud frames per {BUCKET_SECONDS} s (> {THRESHOLD_DB} dB above the file's quiet level)"),
+        Patch(color="orange", alpha=0.3, label=f"main fireworks (≥ {EDGE_FRACTION:.0%} of peak activity)"),
+        Line2D([], [], color="gray", linestyle="--", label="recording end"),
+        Patch(facecolor="#e4e4e4", edgecolor="#b0b0b0", hatch="//", label="no audio"),
     ]
+    fig.legend(handles=handles, loc="outside upper center", ncols=2, frameon=False, fontsize=9)
+    fig.savefig(OUTPUT_PNG, dpi=100)
+    plt.close(fig)
+    print(f"\nSaved {OUTPUT_PNG}")
 
-    datasets = [(rec, process_audio(rec)) for rec in recordings]
-    plot_stacked_recordings(datasets, OUTPUT_PNG)
+
+def main():
+    recordings = [
+        AudioRecording("Silvester 2024.flac", "Silvester 2024", "22:37:00", note="Mic unknown"),
+        AudioRecording("Silvester 2025.flac", "Silvester 2025", "23:13:00", note="Mic unknown"),
+        AudioRecording("Silvester 2026.flac", "Silvester 2026", "22:44:00", note="Samson GoMic"),
+    ]
+    plot([analyze(r) for r in recordings])
 
 
 if __name__ == "__main__":
